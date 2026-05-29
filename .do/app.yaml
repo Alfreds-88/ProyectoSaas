@@ -1,0 +1,138 @@
+# DigitalOcean App Platform spec
+# Deploy with: doctl apps create --spec .do/app.yaml
+# Or paste in the DO console: Apps → Create App → From YAML
+
+name: restaurantos
+region: ams   # Amsterdam — or nyc, sfo, sgp, lon, fra
+
+# ── Backend service ──────────────────────────────────────────────────────────
+services:
+  - name: backend
+    github:
+      repo: tu-org/restaurantos
+      branch: main
+      deploy_on_push: true
+    source_dir: backend
+    dockerfile_path: backend/Dockerfile
+    http_port: 8000
+    instance_size_slug: basic-xs     # $12/mo — upgrade to basic-s for prod
+    instance_count: 1
+    health_check:
+      http_path: /health
+      initial_delay_seconds: 15
+      period_seconds: 30
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: ${restaurantos-db.DATABASE_URL}
+      - key: DATABASE_URL_SYNC
+        scope: RUN_TIME
+        value: ${restaurantos-db.DATABASE_URL}    # DO provides both
+      - key: REDIS_URL
+        scope: RUN_TIME
+        value: ${restaurantos-redis.DATABASE_URL}
+      - key: SECRET_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "CHANGE_ME_generate_with_openssl_rand_hex_32"
+      - key: ENCRYPTION_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "CHANGE_ME_generate_fernet_key"
+      - key: WHATSAPP_VERIFY_TOKEN
+        scope: RUN_TIME
+        value: restaurantos_webhook_verify
+      - key: ENVIRONMENT
+        scope: RUN_TIME
+        value: production
+      - key: ALLOWED_ORIGINS
+        scope: RUN_TIME
+        value: "https://app.yourdomain.com"
+    run_command: >
+      sh -c "alembic upgrade head &&
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2"
+
+  # ── Celery worker ──────────────────────────────────────────────────────────
+  - name: celery-worker
+    github:
+      repo: tu-org/restaurantos
+      branch: main
+    source_dir: backend
+    dockerfile_path: backend/Dockerfile
+    instance_size_slug: basic-xs
+    instance_count: 1
+    run_command: celery -A app.workers.celery_app worker --loglevel=warning --concurrency=2
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: ${restaurantos-db.DATABASE_URL}
+      - key: REDIS_URL
+        scope: RUN_TIME
+        value: ${restaurantos-redis.DATABASE_URL}
+      - key: SECRET_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "SAME_AS_BACKEND"
+      - key: ENCRYPTION_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "SAME_AS_BACKEND"
+
+  # ── Celery beat ────────────────────────────────────────────────────────────
+  - name: celery-beat
+    github:
+      repo: tu-org/restaurantos
+      branch: main
+    source_dir: backend
+    dockerfile_path: backend/Dockerfile
+    instance_size_slug: basic-xs
+    instance_count: 1      # MUST be 1 — multiple beat instances duplicate tasks
+    run_command: celery -A app.workers.celery_app beat --loglevel=warning
+    envs:
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        value: ${restaurantos-db.DATABASE_URL}
+      - key: REDIS_URL
+        scope: RUN_TIME
+        value: ${restaurantos-redis.DATABASE_URL}
+      - key: SECRET_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "SAME_AS_BACKEND"
+      - key: ENCRYPTION_KEY
+        scope: RUN_TIME
+        type: SECRET
+        value: "SAME_AS_BACKEND"
+
+  # ── Frontend ───────────────────────────────────────────────────────────────
+  - name: frontend
+    github:
+      repo: tu-org/restaurantos
+      branch: main
+    source_dir: frontend
+    dockerfile_path: frontend/Dockerfile
+    http_port: 3000
+    instance_size_slug: basic-xs
+    envs:
+      - key: NEXT_PUBLIC_API_URL
+        scope: BUILD_TIME
+        value: "https://api.yourdomain.com/api/v1"
+
+# ── Managed databases ─────────────────────────────────────────────────────────
+databases:
+  - name: restaurantos-db
+    engine: PG
+    version: "16"
+    size: db-s-1vcpu-1gb   # $15/mo — smallest managed Postgres
+    num_nodes: 1
+
+  - name: restaurantos-redis
+    engine: REDIS
+    version: "7"
+    size: db-s-1vcpu-1gb   # $15/mo
+
+# ── Domains ───────────────────────────────────────────────────────────────────
+domains:
+  - domain: app.yourdomain.com
+    type: PRIMARY
+    zone: yourdomain.com
